@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { config } from '../config';
 import { StepCommand, SubmitInput } from '../domain/model';
+import { IdempotencyConflictError } from '../domain/validation';
 import { DatabaseService } from './database.service';
 import { PipelineRepository } from './pipeline.repository';
 
@@ -63,6 +64,19 @@ describeWithDatabase('PipelineRepository integration', () => {
     expect(results.filter((result) => result.created)).toHaveLength(1);
     requestIds.push(results[0].request.id);
     expect(await repository.listEvents(results[0].request.id)).toHaveLength(1);
+  });
+
+  it('rejects reuse of an idempotency key for different request content', async () => {
+    const original = input();
+    const created = await repository.submit(original);
+    requestIds.push(created.request.id);
+
+    await expect(
+      repository.submit({
+        ...original,
+        claims: { ...original.claims, jobTitle: 'Different role' },
+      }),
+    ).rejects.toBeInstanceOf(IdempotencyConflictError);
   });
 
   it('rejects missing required claims before persistence', async () => {
@@ -259,6 +273,33 @@ describeWithDatabase('PipelineRepository integration', () => {
     expect(
       await repository.oldestUnpublishedOutboxAgeSeconds(),
     ).toBeGreaterThanOrEqual(9);
+  });
+
+  it('allocates callback attempt numbers monotonically across redelivery', async () => {
+    const created = await repository.submit({
+      ...input(),
+      callbackUrl: 'https://caller.example/callback',
+    });
+    requestIds.push(created.request.id);
+    const [event] = await repository.listEvents(created.request.id);
+
+    const first = await repository.beginCallbackAttempt(
+      event.eventId,
+      event.requestId,
+      'https://caller.example/callback',
+    );
+    const second = await repository.beginCallbackAttempt(
+      event.eventId,
+      event.requestId,
+      'https://caller.example/callback',
+    );
+
+    expect(first?.attempt).toBe(1);
+    expect(second?.attempt).toBe(2);
+    await repository.completeCallbackAttempt(second!.id, true);
+    expect(
+      (await repository.callbackContext(event.eventId))?.alreadyDelivered,
+    ).toBe(true);
   });
 
   it('allows only one concurrent retry attempt', async () => {

@@ -10,6 +10,7 @@ function request(overrides: Partial<RequestRecord> = {}): RequestRecord {
   return {
     id: '00000000-0000-4000-8000-000000000010',
     idempotency_key: 'worker-test',
+    request_fingerprint: 'worker-fingerprint',
     subject_did: 'did:example:active',
     credential_type: 'EmploymentCredential',
     claims: {

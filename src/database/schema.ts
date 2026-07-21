@@ -61,6 +61,7 @@ export const credentialRequests = pgTable(
   {
     id: uuid().defaultRandom().primaryKey(),
     idempotency_key: text().notNull().unique(),
+    request_fingerprint: text().notNull(),
     subject_did: text().notNull(),
     credential_type: text().$type<CredentialType>().notNull(),
     claims: jsonb().$type<Record<string, unknown>>().notNull(),
@@ -142,10 +143,6 @@ export const pipelineEvents = pgTable(
       sql`${table.sequence_number} > 0`,
     ),
     check('pipeline_events_attempt_check', sql`${table.attempt} > 0`),
-    index('pipeline_events_request_sequence_idx').on(
-      table.request_id,
-      table.sequence_number,
-    ),
   ],
 );
 

@@ -66,6 +66,10 @@ describe('Kafka message codecs', () => {
       'a step on a request event',
       JSON.stringify({ ...event, step: 'IDENTITY_VERIFICATION' }),
     ],
+    [
+      'an invalid type-specific payload',
+      JSON.stringify({ ...event, type: 'REQUEST_COMPLETED', payload: {} }),
+    ],
   ])('rejects a pipeline event with %s', (_case, serialized) => {
     expect(() => decodePipelineEvent(serialized)).toThrow(
       InvalidKafkaMessageError,

@@ -128,7 +128,17 @@ export class CallbackDispatcherService
     if (!context || !context.request.callback_url || context.alreadyDelivered)
       return;
     const url = context.request.callback_url;
-    for (let attempt = 1; attempt <= config.callbackMaxAttempts; attempt += 1) {
+    for (
+      let dispatchAttempt = 1;
+      dispatchAttempt <= config.callbackMaxAttempts;
+      dispatchAttempt += 1
+    ) {
+      const delivery = await this.repository.beginCallbackAttempt(
+        event.eventId,
+        event.requestId,
+        url,
+      );
+      if (!delivery) throw new Error('Callback event no longer exists');
       const controller = new AbortController();
       const timeout = setTimeout(
         () => controller.abort(),
@@ -143,14 +153,8 @@ export class CallbackDispatcherService
         );
         if (response.ok) {
           this.metrics.recordCallbackAttempt('success');
-          const deliveryId = await this.repository.recordCallback(
-            event.eventId,
-            event.requestId,
-            url,
-            attempt,
-            true,
-          );
-          this.logDelivery(event, attempt, deliveryId, 'success');
+          await this.repository.completeCallbackAttempt(delivery.id, true);
+          this.logDelivery(event, delivery.attempt, delivery.id, 'success');
           return;
         }
         const retryable =
@@ -160,18 +164,15 @@ export class CallbackDispatcherService
         this.metrics.recordCallbackAttempt(
           retryable ? 'retryable_http_failure' : 'permanent_http_failure',
         );
-        const deliveryId = await this.repository.recordCallback(
-          event.eventId,
-          event.requestId,
-          url,
-          attempt,
+        await this.repository.completeCallbackAttempt(
+          delivery.id,
           false,
           `HTTP ${response.status}`,
         );
         this.logDelivery(
           event,
-          attempt,
-          deliveryId,
+          delivery.attempt,
+          delivery.id,
           retryable ? 'retryable_http_failure' : 'permanent_http_failure',
           response.status,
         );
@@ -179,15 +180,17 @@ export class CallbackDispatcherService
       } catch (error) {
         if (error instanceof UnsafeCallbackUrlError) {
           this.metrics.recordCallbackAttempt('blocked_destination');
-          const deliveryId = await this.repository.recordCallback(
-            event.eventId,
-            event.requestId,
-            url,
-            attempt,
+          await this.repository.completeCallbackAttempt(
+            delivery.id,
             false,
             'Blocked callback destination',
           );
-          this.logDelivery(event, attempt, deliveryId, 'blocked_destination');
+          this.logDelivery(
+            event,
+            delivery.attempt,
+            delivery.id,
+            'blocked_destination',
+          );
           return;
         }
         const outcome =
@@ -195,21 +198,18 @@ export class CallbackDispatcherService
             ? 'timeout'
             : 'network_failure';
         this.metrics.recordCallbackAttempt(outcome);
-        const deliveryId = await this.repository.recordCallback(
-          event.eventId,
-          event.requestId,
-          url,
-          attempt,
+        await this.repository.completeCallbackAttempt(
+          delivery.id,
           false,
           error instanceof Error ? error.name : 'NetworkError',
         );
-        this.logDelivery(event, attempt, deliveryId, outcome);
+        this.logDelivery(event, delivery.attempt, delivery.id, outcome);
       } finally {
         clearTimeout(timeout);
       }
-      if (attempt < config.callbackMaxAttempts)
+      if (dispatchAttempt < config.callbackMaxAttempts)
         await new Promise((resolve) =>
-          setTimeout(resolve, 250 * 2 ** (attempt - 1)),
+          setTimeout(resolve, 250 * 2 ** (dispatchAttempt - 1)),
         );
     }
     this.logger.warn({

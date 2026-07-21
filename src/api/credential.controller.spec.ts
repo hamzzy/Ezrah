@@ -2,6 +2,7 @@ import { status as grpcStatus } from '@grpc/grpc-js';
 import { Subject } from 'rxjs';
 import { PipelineRepository } from '../database/pipeline.repository';
 import { PipelineEvent, RequestRecord } from '../domain/model';
+import { IdempotencyConflictError } from '../domain/validation';
 import { NotificationService } from '../observation/notification.service';
 import { CredentialController } from './credential.controller';
 
@@ -12,6 +13,7 @@ function request(): RequestRecord {
   return {
     id: requestId,
     idempotency_key: 'watch-test',
+    request_fingerprint: 'watch-fingerprint',
     subject_did: 'did:example:watch',
     credential_type: 'EmploymentCredential',
     claims: {},
@@ -27,16 +29,28 @@ function request(): RequestRecord {
 }
 
 function event(sequenceNumber: number): PipelineEvent {
-  return {
+  const base = {
     eventId: `00000000-0000-4000-8000-${sequenceNumber.toString().padStart(12, '0')}`,
     requestId,
     sequenceNumber,
-    type: sequenceNumber === 1 ? 'REQUEST_ACCEPTED' : 'STEP_STARTED',
-    ...(sequenceNumber > 1 ? ({ step: 'IDENTITY_VERIFICATION' } as const) : {}),
     attempt: 1,
     timestamp: new Date(sequenceNumber * 1000).toISOString(),
-    payload: {},
   };
+  return sequenceNumber === 1
+    ? {
+        ...base,
+        type: 'REQUEST_ACCEPTED',
+        payload: {
+          subjectDid: 'did:example:watch',
+          credentialType: 'EmploymentCredential',
+        },
+      }
+    : {
+        ...base,
+        type: 'STEP_STARTED',
+        step: 'IDENTITY_VERIFICATION',
+        payload: {},
+      };
 }
 
 const flush = (): Promise<void> =>
@@ -44,21 +58,47 @@ const flush = (): Promise<void> =>
 
 describe('CredentialController WatchRequest', () => {
   let repository: jest.Mocked<
-    Pick<PipelineRepository, 'getRequest' | 'listEvents'>
+    Pick<PipelineRepository, 'getRequest' | 'listEvents' | 'submit'>
   >;
-  let requestEvents: Subject<string>;
+  let requestEvents: Subject<void>;
   let controller: CredentialController;
 
   beforeEach(() => {
     repository = {
       getRequest: jest.fn().mockResolvedValue(request()),
       listEvents: jest.fn().mockResolvedValue([]),
+      submit: jest.fn(),
     };
-    requestEvents = new Subject<string>();
+    requestEvents = new Subject<void>();
     controller = new CredentialController(
       repository as unknown as PipelineRepository,
-      { requestEvents } as NotificationService,
+      {
+        watch: jest.fn().mockReturnValue(requestEvents),
+      } as unknown as NotificationService,
     );
+  });
+
+  it('reports reuse of an idempotency key for different input', async () => {
+    repository.submit.mockRejectedValue(
+      new IdempotencyConflictError(
+        'idempotencyKey is already associated with a different request',
+      ),
+    );
+
+    await expect(
+      controller.submit({
+        subjectDid: 'did:example:subject',
+        credentialType: 'EmploymentCredential',
+        claimsJson: '{}',
+        idempotencyKey: 'shared-key',
+      }),
+    ).rejects.toMatchObject({
+      error: {
+        code: grpcStatus.ALREADY_EXISTS,
+        message:
+          'idempotencyKey is already associated with a different request',
+      },
+    });
   });
 
   it('replays durable history in sequence order', async () => {
@@ -78,7 +118,7 @@ describe('CredentialController WatchRequest', () => {
   it('does not miss an event emitted during replay', async () => {
     repository.listEvents
       .mockImplementationOnce(async () => {
-        requestEvents.next(requestId);
+        requestEvents.next();
         return [event(1)];
       })
       .mockResolvedValueOnce([event(2)]);

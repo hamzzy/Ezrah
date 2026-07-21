@@ -4,6 +4,7 @@ import { and, asc, eq, gt, isNull, or, sql } from 'drizzle-orm';
 import { topics } from '../config';
 import {
   EventType,
+  EventPayloadMap,
   PipelineEvent,
   RequestRecord,
   RequestStatus,
@@ -12,7 +13,12 @@ import {
   SubmitInput,
   steps,
 } from '../domain/model';
-import { deriveIdempotencyKey, validateSubmission } from '../domain/validation';
+import {
+  deriveIdempotencyKey,
+  deriveRequestFingerprint,
+  IdempotencyConflictError,
+  validateSubmission,
+} from '../domain/validation';
 import { DatabaseService, DatabaseTransaction } from './database.service';
 import {
   callbackDeliveries,
@@ -53,13 +59,17 @@ export class PipelineRepository {
     return topics[step];
   }
 
-  private async appendEvent(
+  private async appendEvent<Type extends EventType>(
     tx: DatabaseTransaction,
     request: RequestRecord,
-    type: EventType,
-    payload: Record<string, unknown>,
-    step?: StepName,
+    type: Type,
+    payload: EventPayloadMap[Type],
+    ...stepArgument: Type extends
+      'STEP_STARTED' | 'STEP_COMPLETED' | 'STEP_FAILED'
+      ? [StepName]
+      : []
   ): Promise<PipelineEvent> {
+    const step = stepArgument[0] as StepName | undefined;
     const [sequence] = await tx
       .select({
         value: sql<number>`coalesce(max(${pipelineEvents.sequence_number}), 0) + 1`,
@@ -81,7 +91,7 @@ export class PipelineRepository {
         sequence_number: pipelineEvents.sequence_number,
         created_at: pipelineEvents.created_at,
       });
-    const event: PipelineEvent = {
+    const event = {
       eventId: row.id,
       requestId: request.id,
       sequenceNumber: row.sequence_number,
@@ -90,7 +100,7 @@ export class PipelineRepository {
       attempt: request.attempt,
       timestamp: row.created_at.toISOString(),
       payload,
-    };
+    } as PipelineEvent;
     await this.enqueue(tx, request.id, topics.PIPELINE_EVENTS, event);
     await tx.execute(
       sql`select pg_notify('pipeline_events', ${JSON.stringify({
@@ -120,12 +130,14 @@ export class PipelineRepository {
     input: SubmitInput,
   ): Promise<{ request: RequestRecord; created: boolean }> {
     const credentialType = validateSubmission(input);
+    const fingerprint = deriveRequestFingerprint(input);
     const key = input.idempotencyKey?.trim() || deriveIdempotencyKey(input);
     return this.database.transaction(async (tx) => {
       const [request] = await tx
         .insert(credentialRequests)
         .values({
           idempotency_key: key,
+          request_fingerprint: fingerprint,
           subject_did: input.subjectDid,
           credential_type: credentialType,
           claims: input.claims,
@@ -139,6 +151,29 @@ export class PipelineRepository {
           .from(credentialRequests)
           .where(eq(credentialRequests.idempotency_key, key))
           .limit(1);
+        const existingFingerprint = existing.request_fingerprint.startsWith(
+          'legacy:',
+        )
+          ? deriveRequestFingerprint({
+              subjectDid: existing.subject_did,
+              credentialType: existing.credential_type,
+              claims: existing.claims,
+              ...(existing.callback_url
+                ? { callbackUrl: existing.callback_url }
+                : {}),
+            })
+          : existing.request_fingerprint;
+        if (existingFingerprint !== fingerprint) {
+          throw new IdempotencyConflictError(
+            'idempotencyKey is already associated with a different request',
+          );
+        }
+        if (existing.request_fingerprint.startsWith('legacy:')) {
+          await tx
+            .update(credentialRequests)
+            .set({ request_fingerprint: existingFingerprint })
+            .where(eq(credentialRequests.id, existing.id));
+        }
         return { request: existing, created: false };
       }
       await tx.insert(pipelineSteps).values(
@@ -189,7 +224,7 @@ export class PipelineRepository {
       attempt: row.attempt,
       timestamp: row.created_at.toISOString(),
       payload: row.payload,
-    }));
+    })) as PipelineEvent[];
   }
 
   async startStep(
@@ -519,29 +554,60 @@ export class PipelineRepository {
     return { request, alreadyDelivered: Boolean(delivered) };
   }
 
-  async recordCallback(
+  async beginCallbackAttempt(
     eventId: string,
     requestId: string,
     url: string,
-    attempt: number,
+  ): Promise<{ id: string; attempt: number } | null> {
+    return this.database.transaction(async (tx) => {
+      const [event] = await tx
+        .select({ id: pipelineEvents.id })
+        .from(pipelineEvents)
+        .where(
+          and(
+            eq(pipelineEvents.id, eventId),
+            eq(pipelineEvents.request_id, requestId),
+          ),
+        )
+        .for('update');
+      if (!event) return null;
+      const [next] = await tx
+        .select({
+          attempt: sql<number>`coalesce(max(${callbackDeliveries.attempt}), 0) + 1`,
+        })
+        .from(callbackDeliveries)
+        .where(eq(callbackDeliveries.event_id, eventId));
+      const [delivery] = await tx
+        .insert(callbackDeliveries)
+        .values({
+          request_id: requestId,
+          event_id: eventId,
+          url,
+          attempt: next.attempt,
+          status: 'pending',
+        })
+        .returning({ id: callbackDeliveries.id });
+      return { id: delivery.id, attempt: next.attempt };
+    });
+  }
+
+  async completeCallbackAttempt(
+    deliveryId: string,
     success: boolean,
     error?: string,
-  ): Promise<string | null> {
-    const [delivery] = await this.database.db
-      .insert(callbackDeliveries)
-      .values({
-        request_id: requestId,
-        event_id: eventId,
-        url,
-        attempt,
+  ): Promise<void> {
+    await this.database.db
+      .update(callbackDeliveries)
+      .set({
         status: success ? 'success' : 'failed',
         last_error: error ?? null,
         delivered_at: success ? new Date() : null,
       })
-      .onConflictDoNothing({
-        target: [callbackDeliveries.event_id, callbackDeliveries.attempt],
-      })
-      .returning({ id: callbackDeliveries.id });
-    return delivery?.id ?? null;
+      .where(
+        and(
+          eq(callbackDeliveries.id, deliveryId),
+          eq(callbackDeliveries.status, 'pending'),
+        ),
+      );
   }
 }

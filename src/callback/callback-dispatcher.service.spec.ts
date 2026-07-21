@@ -24,6 +24,7 @@ function request(
   return {
     id: event.requestId,
     idempotency_key: 'callback-test',
+    request_fingerprint: 'callback-fingerprint',
     subject_did: 'did:example:callback',
     credential_type: 'EmploymentCredential',
     claims: {},
@@ -48,7 +49,8 @@ describe('CallbackDispatcherService', () => {
   };
   let repository: {
     callbackContext: jest.Mock;
-    recordCallback: jest.Mock;
+    beginCallbackAttempt: jest.Mock;
+    completeCallbackAttempt: jest.Mock;
   };
   let kafka: { kafka: { consumer: jest.Mock } };
   let metrics: {
@@ -59,6 +61,7 @@ describe('CallbackDispatcherService', () => {
   let service: CallbackDispatcherService;
 
   beforeEach(() => {
+    let nextAttempt = 0;
     config.callbackMaxAttempts = 3;
     config.callbackTimeoutMs = 100;
     repository = {
@@ -66,9 +69,11 @@ describe('CallbackDispatcherService', () => {
         request: request(),
         alreadyDelivered: false,
       }),
-      recordCallback: jest
-        .fn()
-        .mockResolvedValue('00000000-0000-4000-8000-000000000022'),
+      beginCallbackAttempt: jest.fn().mockImplementation(async () => ({
+        id: '00000000-0000-4000-8000-000000000022',
+        attempt: (nextAttempt += 1),
+      })),
+      completeCallbackAttempt: jest.fn().mockResolvedValue(undefined),
     };
     kafka = { kafka: { consumer: jest.fn() } };
     metrics = {
@@ -105,11 +110,13 @@ describe('CallbackDispatcherService', () => {
       event.eventId,
       expect.any(AbortSignal),
     );
-    expect(repository.recordCallback).toHaveBeenCalledWith(
+    expect(repository.beginCallbackAttempt).toHaveBeenCalledWith(
       event.eventId,
       event.requestId,
       request().callback_url,
-      1,
+    );
+    expect(repository.completeCallbackAttempt).toHaveBeenCalledWith(
+      '00000000-0000-4000-8000-000000000022',
       true,
     );
     expect(metrics.recordCallbackAttempt).toHaveBeenCalledWith('success');
@@ -124,7 +131,8 @@ describe('CallbackDispatcherService', () => {
     await (service as unknown as { dispatch: Dispatch }).dispatch(event);
 
     expect(http.postJson).not.toHaveBeenCalled();
-    expect(repository.recordCallback).not.toHaveBeenCalled();
+    expect(repository.beginCallbackAttempt).not.toHaveBeenCalled();
+    expect(repository.completeCallbackAttempt).not.toHaveBeenCalled();
     expect(metrics.recordCallbackAttempt).not.toHaveBeenCalled();
   });
 
@@ -137,7 +145,8 @@ describe('CallbackDispatcherService', () => {
     await (service as unknown as { dispatch: Dispatch }).dispatch(event);
 
     expect(http.postJson).not.toHaveBeenCalled();
-    expect(repository.recordCallback).not.toHaveBeenCalled();
+    expect(repository.beginCallbackAttempt).not.toHaveBeenCalled();
+    expect(repository.completeCallbackAttempt).not.toHaveBeenCalled();
     expect(metrics.recordCallbackAttempt).not.toHaveBeenCalled();
   });
 
@@ -147,11 +156,8 @@ describe('CallbackDispatcherService', () => {
     await (service as unknown as { dispatch: Dispatch }).dispatch(event);
 
     expect(http.postJson).toHaveBeenCalledTimes(1);
-    expect(repository.recordCallback).toHaveBeenCalledWith(
-      event.eventId,
-      event.requestId,
-      request().callback_url,
-      1,
+    expect(repository.completeCallbackAttempt).toHaveBeenCalledWith(
+      '00000000-0000-4000-8000-000000000022',
       false,
       'HTTP 400',
     );
@@ -173,23 +179,18 @@ describe('CallbackDispatcherService', () => {
     await pending;
 
     expect(http.postJson).toHaveBeenCalledTimes(2);
-    expect(repository.recordCallback).toHaveBeenNthCalledWith(
+    expect(repository.completeCallbackAttempt).toHaveBeenNthCalledWith(
       1,
-      event.eventId,
-      event.requestId,
-      request().callback_url,
-      1,
+      '00000000-0000-4000-8000-000000000022',
       false,
       'HTTP 503',
     );
-    expect(repository.recordCallback).toHaveBeenNthCalledWith(
+    expect(repository.completeCallbackAttempt).toHaveBeenNthCalledWith(
       2,
-      event.eventId,
-      event.requestId,
-      request().callback_url,
-      2,
+      '00000000-0000-4000-8000-000000000022',
       true,
     );
+    expect(repository.beginCallbackAttempt).toHaveBeenCalledTimes(2);
     expect(metrics.recordCallbackAttempt.mock.calls).toEqual([
       ['retryable_http_failure'],
       ['success'],
@@ -217,11 +218,8 @@ describe('CallbackDispatcherService', () => {
     await jest.advanceTimersByTimeAsync(10);
     await pending;
 
-    expect(repository.recordCallback).toHaveBeenCalledWith(
-      event.eventId,
-      event.requestId,
-      request().callback_url,
-      1,
+    expect(repository.completeCallbackAttempt).toHaveBeenCalledWith(
+      '00000000-0000-4000-8000-000000000022',
       false,
       'AbortError',
     );
@@ -236,11 +234,8 @@ describe('CallbackDispatcherService', () => {
     await (service as unknown as { dispatch: Dispatch }).dispatch(event);
 
     expect(http.postJson).toHaveBeenCalledTimes(1);
-    expect(repository.recordCallback).toHaveBeenCalledWith(
-      event.eventId,
-      event.requestId,
-      request().callback_url,
-      1,
+    expect(repository.completeCallbackAttempt).toHaveBeenCalledWith(
+      '00000000-0000-4000-8000-000000000022',
       false,
       'Blocked callback destination',
     );

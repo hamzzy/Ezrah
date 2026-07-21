@@ -161,6 +161,36 @@ describe('CredentialPipeline gRPC API (e2e)', () => {
     ).rejects.toMatchObject({ code: grpc.status.INVALID_ARGUMENT });
   });
 
+  it('rejects an idempotency key reused for different input', async () => {
+    const idempotencyKey = `e2e-conflict-${randomUUID()}`;
+    const request: SubmitRequest = {
+      subjectDid: `did:polygon:0x${randomUUID().replace(/-/g, '')}`,
+      credentialType: 'EmploymentCredential',
+      claimsJson: JSON.stringify({
+        employerName: 'Ezrah',
+        jobTitle: 'Engineer',
+        startDate: '2026-07-21',
+      }),
+      idempotencyKey,
+    };
+
+    await submit(request);
+
+    await expect(
+      submit({
+        ...request,
+        claimsJson: JSON.stringify({
+          employerName: 'Different employer',
+          jobTitle: 'Engineer',
+          startDate: '2026-07-21',
+        }),
+      }),
+    ).rejects.toMatchObject({
+      code: grpc.status.ALREADY_EXISTS,
+      details: 'idempotencyKey is already associated with a different request',
+    });
+  });
+
   it('deduplicates submissions and streams one ordered pipeline to completion', async () => {
     const subjectDid = `did:polygon:0x${randomUUID().replace(/-/g, '')}`;
     const request: SubmitRequest = {

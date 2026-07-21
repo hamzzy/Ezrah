@@ -1,5 +1,6 @@
 import {
   EventType,
+  credentialTypes,
   PipelineEvent,
   StepCommand,
   StepName,
@@ -61,6 +62,18 @@ function requireUuid(value: unknown, field: string): asserts value is string {
   }
 }
 
+function requireString(value: unknown, field: string): asserts value is string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new InvalidKafkaMessageError(`invalid_${field}`);
+  }
+}
+
+function requireStep(value: unknown, field: string): asserts value is StepName {
+  if (!isStep(value)) {
+    throw new InvalidKafkaMessageError(`invalid_${field}`);
+  }
+}
+
 export function decodeStepCommand(serialized: string): StepCommand {
   const value = parseObject(serialized);
   requireUuid(value.requestId, 'request_id');
@@ -112,6 +125,55 @@ export function decodePipelineEvent(serialized: string): PipelineEvent {
     throw new InvalidKafkaMessageError('unexpected_step');
   }
 
+  const payload = value.payload as Record<string, unknown>;
+  switch (value.type) {
+    case 'REQUEST_ACCEPTED':
+      requireString(payload.subjectDid, 'subject_did');
+      if (
+        typeof payload.credentialType !== 'string' ||
+        !credentialTypes.includes(
+          payload.credentialType as (typeof credentialTypes)[number],
+        )
+      ) {
+        throw new InvalidKafkaMessageError('invalid_credential_type');
+      }
+      break;
+    case 'REQUEST_RETRY_ACCEPTED':
+      requireStep(payload.failedStep, 'failed_step');
+      break;
+    case 'STEP_STARTED':
+      break;
+    case 'STEP_COMPLETED':
+      if (
+        typeof payload.durationMs !== 'number' ||
+        !Number.isFinite(payload.durationMs) ||
+        payload.durationMs < 0
+      ) {
+        throw new InvalidKafkaMessageError('invalid_duration_ms');
+      }
+      break;
+    case 'STEP_FAILED':
+      requireString(payload.reason, 'reason');
+      requireString(payload.errorCode, 'error_code');
+      if (typeof payload.retryable !== 'boolean') {
+        throw new InvalidKafkaMessageError('invalid_retryable');
+      }
+      break;
+    case 'REQUEST_COMPLETED':
+      if (
+        !payload.credential ||
+        typeof payload.credential !== 'object' ||
+        Array.isArray(payload.credential)
+      ) {
+        throw new InvalidKafkaMessageError('invalid_credential');
+      }
+      break;
+    case 'REQUEST_FAILED':
+      requireStep(payload.failedStep, 'failed_step');
+      requireString(payload.reason, 'reason');
+      break;
+  }
+
   return {
     eventId: value.eventId,
     requestId: value.requestId,
@@ -120,6 +182,6 @@ export function decodePipelineEvent(serialized: string): PipelineEvent {
     ...(requiresStep ? { step: value.step as StepName } : {}),
     attempt: value.attempt,
     timestamp: value.timestamp,
-    payload: value.payload as Record<string, unknown>,
-  };
+    payload,
+  } as PipelineEvent;
 }

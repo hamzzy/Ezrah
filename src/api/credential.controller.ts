@@ -5,7 +5,10 @@ import { Observable, Subscription } from 'rxjs';
 import { PipelineRepository } from '../database/pipeline.repository';
 import { isUuid } from '../domain/identifier';
 import { PipelineEvent, RequestRecord, SubmitInput } from '../domain/model';
-import { ValidationError } from '../domain/validation';
+import {
+  IdempotencyConflictError,
+  ValidationError,
+} from '../domain/validation';
 import { NotificationService } from '../observation/notification.service';
 import { StructuredLogger } from '../observability/structured-logger';
 
@@ -133,6 +136,9 @@ export class CredentialController {
         });
         throw this.rpc(grpcStatus.INVALID_ARGUMENT, error.message);
       }
+      if (error instanceof IdempotencyConflictError) {
+        throw this.rpc(grpcStatus.ALREADY_EXISTS, error.message);
+      }
       throw error;
     }
   }
@@ -209,10 +215,9 @@ export class CredentialController {
       };
       // Subscribe before replay. The final catch-up triggered immediately afterwards
       // closes the replay-to-live handoff race using the durable sequence cursor.
-      const subscription: Subscription =
-        this.notifications.requestEvents.subscribe((notifiedRequestId) => {
-          if (notifiedRequestId === requestId) void catchUp();
-        });
+      const subscription: Subscription = this.notifications
+        .watch(requestId)
+        .subscribe(() => void catchUp());
       this.logger.log({
         event: 'request_watch_opened',
         requestId,

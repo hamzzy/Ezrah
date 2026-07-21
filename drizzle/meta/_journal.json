@@ -8,6 +8,13 @@
       "when": 1784623544075,
       "tag": "20260721084544_initial",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1784631844066,
+      "tag": "20260721110404_strengthen_state_models",
+      "breakpoints": true
     }
   ]
 }

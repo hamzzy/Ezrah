@@ -15,6 +15,7 @@ const requiredClaims: Record<CredentialType, readonly string[]> = {
 };
 
 export class ValidationError extends Error {}
+export class IdempotencyConflictError extends Error {}
 
 export function canonicalize(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
@@ -28,16 +29,21 @@ export function canonicalize(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function deriveIdempotencyKey(input: SubmitInput): string {
+export function deriveRequestFingerprint(input: SubmitInput): string {
   return createHash('sha256')
     .update(
       canonicalize({
+        callbackUrl: input.callbackUrl ?? null,
         claims: input.claims,
         credentialType: input.credentialType,
         subjectDid: input.subjectDid,
       }),
     )
     .digest('hex');
+}
+
+export function deriveIdempotencyKey(input: SubmitInput): string {
+  return deriveRequestFingerprint(input);
 }
 
 export function validateSubmission(input: SubmitInput): CredentialType {

@@ -21,14 +21,20 @@ export type RequestStatus =
   | 'COMPLETED'
   | 'FAILED';
 export type StepStatus = 'pending' | 'in_progress' | 'completed' | 'failed';
-export type EventType =
-  | 'REQUEST_ACCEPTED'
-  | 'REQUEST_RETRY_ACCEPTED'
-  | 'STEP_STARTED'
-  | 'STEP_COMPLETED'
-  | 'STEP_FAILED'
-  | 'REQUEST_COMPLETED'
-  | 'REQUEST_FAILED';
+export interface EventPayloadMap {
+  REQUEST_ACCEPTED: {
+    subjectDid: string;
+    credentialType: CredentialType;
+  };
+  REQUEST_RETRY_ACCEPTED: { failedStep: StepName };
+  STEP_STARTED: Record<string, never>;
+  STEP_COMPLETED: { durationMs: number };
+  STEP_FAILED: { reason: string; errorCode: string; retryable: boolean };
+  REQUEST_COMPLETED: { credential: Record<string, unknown> };
+  REQUEST_FAILED: { failedStep: StepName; reason: string };
+}
+export type EventType = keyof EventPayloadMap;
+export type StepEventType = 'STEP_STARTED' | 'STEP_COMPLETED' | 'STEP_FAILED';
 
 export interface SubmitInput {
   subjectDid: string;
@@ -37,16 +43,19 @@ export interface SubmitInput {
   callbackUrl?: string;
   idempotencyKey?: string;
 }
-export interface PipelineEvent {
+interface PipelineEventBase {
   eventId: string;
   requestId: string;
   sequenceNumber: number;
-  type: EventType;
-  step?: StepName;
   attempt: number;
   timestamp: string;
-  payload: Record<string, unknown>;
 }
+export type PipelineEvent = {
+  [Type in EventType]: PipelineEventBase & {
+    type: Type;
+    payload: EventPayloadMap[Type];
+  } & (Type extends StepEventType ? { step: StepName } : { step?: never });
+}[EventType];
 export interface StepCommand {
   requestId: string;
   step: StepName;
@@ -55,6 +64,7 @@ export interface StepCommand {
 export interface RequestRecord {
   id: string;
   idempotency_key: string;
+  request_fingerprint: string;
   subject_did: string;
   credential_type: CredentialType;
   claims: Record<string, unknown>;

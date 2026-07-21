@@ -4,7 +4,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { Client, Notification } from 'pg';
-import { Subject } from 'rxjs';
+import { Observable, Subject } from 'rxjs';
 import { config } from '../config';
 import { StructuredLogger } from '../observability/structured-logger';
 
@@ -16,7 +16,10 @@ export class NotificationService
   private readonly client = new Client({
     connectionString: config.databaseUrl,
   });
-  readonly requestEvents = new Subject<string>();
+  private readonly requestChannels = new Map<
+    string,
+    { subject: Subject<void>; subscribers: number }
+  >();
   private connected = false;
 
   async onModuleInit(): Promise<void> {
@@ -29,7 +32,7 @@ export class NotificationService
         const value = JSON.parse(notification.payload) as {
           requestId?: string;
         };
-        if (value.requestId) this.requestEvents.next(value.requestId);
+        if (value.requestId) this.notifyRequest(value.requestId);
       } catch (error) {
         this.logger.warn({
           event: 'postgres_notification_discarded',
@@ -47,8 +50,37 @@ export class NotificationService
     await this.client.query('LISTEN pipeline_events');
   }
 
+  watch(requestId: string): Observable<void> {
+    return new Observable((subscriber) => {
+      let channel = this.requestChannels.get(requestId);
+      if (!channel) {
+        channel = { subject: new Subject<void>(), subscribers: 0 };
+        this.requestChannels.set(requestId, channel);
+      }
+      channel.subscribers += 1;
+      const subscription = channel.subject.subscribe(subscriber);
+      return () => {
+        subscription.unsubscribe();
+        const current = this.requestChannels.get(requestId);
+        if (!current) return;
+        current.subscribers -= 1;
+        if (current.subscribers === 0) {
+          current.subject.complete();
+          this.requestChannels.delete(requestId);
+        }
+      };
+    });
+  }
+
+  private notifyRequest(requestId: string): void {
+    this.requestChannels.get(requestId)?.subject.next();
+  }
+
   async onApplicationShutdown(): Promise<void> {
-    this.requestEvents.complete();
+    for (const channel of this.requestChannels.values()) {
+      channel.subject.complete();
+    }
+    this.requestChannels.clear();
     if (this.connected) await this.client.end();
   }
 }

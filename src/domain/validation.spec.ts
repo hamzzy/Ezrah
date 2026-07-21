@@ -1,6 +1,7 @@
 import {
   canonicalize,
   deriveIdempotencyKey,
+  deriveRequestFingerprint,
   validateFullClaims,
   validateSubmission,
   ValidationError,
@@ -102,6 +103,15 @@ describe('credential validation', () => {
       },
     });
     expect(first).toBe(second);
+  });
+
+  it('includes callback delivery semantics in the request fingerprint', () => {
+    expect(deriveRequestFingerprint(valid)).not.toBe(
+      deriveRequestFingerprint({
+        ...valid,
+        callbackUrl: 'https://caller.example/callback',
+      }),
+    );
   });
 
   it('rejects malformed claims in the asynchronous validation tier', () => {

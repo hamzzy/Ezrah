@@ -168,7 +168,7 @@ Expected business failures are persisted as `STEP_FAILED` and `REQUEST_FAILED`; 
 
 The API synchronously checks the credential type, DID shape, required claim presence, and callback URL before opening a transaction. Invalid input receives gRPC `INVALID_ARGUMENT` and writes nothing.
 
-A caller may supply an idempotency key. Otherwise the service hashes a canonical, recursively key-sorted representation of `(subjectDid, credentialType, claims)`. A unique Postgres constraint and `INSERT ... ON CONFLICT DO NOTHING` make concurrent duplicate submissions converge on one request ID. Only the transaction that inserts the request enqueues work.
+A caller may supply an idempotency key. Otherwise the service hashes a canonical, recursively key-sorted representation of `(subjectDid, credentialType, claims, callbackUrl)`. The same request fingerprint is stored separately from the client-facing key. Reusing a key with identical input returns the original request; reusing it for different input returns gRPC `ALREADY_EXISTS` instead of silently aliasing unrelated work. A unique Postgres constraint and `INSERT ... ON CONFLICT DO NOTHING` make concurrent identical submissions converge on one request ID. Only the transaction that inserts the request enqueues work.
 
 Kafka delivery is at least once. Each command carries its request attempt. Workers lock and compare authoritative request/step state; stale attempts and terminal steps are no-ops. A redelivery after a crash while a step is `in_progress` may safely resume the simulated operation without emitting another `STEP_STARTED`; guarded completion permits only one terminal transition.
 
@@ -184,11 +184,13 @@ Every event uses one envelope: `eventId`, `requestId`, monotonic `sequenceNumber
 
 The common envelope makes every event independently attributable, ordered, and safe to deduplicate. `eventId` provides delivery identity, `requestId` provides correlation and the Kafka partition key, `sequenceNumber` defines the canonical per-request order, and `attempt` separates an explicit retry from stale work belonging to an earlier attempt. Keeping type-specific data inside `payload` allows event details to evolve without changing the fields consumers need for routing and state reconstruction.
 
+In TypeScript, `PipelineEvent` is a discriminated union keyed by `type`: each event type has its own payload shape, and step events require `step` while request-level events forbid it. Consumer-boundary decoders validate both the common envelope and the selected type-specific payload before application code sees the message. This gives JSON messages schema-like runtime safety without adding a Schema Registry to the take-home stack.
+
 The event stream reconstructs the complete pipeline lifecycle—current phase, completed and failed steps, attempt boundaries, failure details, and final credential—but deliberately does not reproduce the complete sensitive request document. Claims remain in Postgres and are excluded from progress events to avoid expanding their distribution through Kafka, callbacks, and long-lived observers. An authorized caller that needs the materialized outcome can use `GetRequestStatus`; the original submitter already possesses the submitted claims.
 
 ### Real-time observation and alternatives considered
 
-`WatchRequest` subscribes to Postgres notifications before replaying durable events. Notifications contain only a request ID/event cursor and are wake-up signals, never event data. The watcher queries by sequence cursor, performs catch-up again after subscription, detects gaps, and unsubscribes on client cancellation. `GetRequestStatus` is the polling fallback.
+`WatchRequest` subscribes to Postgres notifications before replaying durable events. Notifications contain only a request ID/event cursor and are wake-up signals, never event data. The in-process registry routes each notification to subscribers for that request ID instead of scanning or waking every connected watcher, and removes the keyed channel when its last subscriber leaves. The watcher queries by sequence cursor, performs catch-up again after subscription, detects gaps, and unsubscribes on client cancellation. `GetRequestStatus` is the polling fallback.
 
 The selected design combines a server-streaming gRPC API with durable Postgres replay and `LISTEN`/`NOTIFY` wake-ups. Polling alone would be simpler but would add observation latency and repeated database reads. Giving upstream callers direct Kafka access would preserve durability but would expose internal topics, credentials, offsets, and consumer-group lifecycle. In-memory pub/sub would be low latency but could neither survive process restarts nor replay missed events. Postgres notifications provide low-latency wake-ups without becoming a source of truth; if a notification is lost, the next catch-up query still reads the canonical event history.
 
@@ -196,7 +198,7 @@ The selected design combines a server-streaming gRPC API with durable Postgres r
 
 Relay instances claim batches with `FOR UPDATE SKIP LOCKED`, stamp a lease token in a short database transaction, then publish outside the transaction. A row is marked published only after Kafka acknowledges it; abandoned leases expire after one minute. This allows multiple relay instances without holding database connections while Kafka is slow.
 
-The callback consumer filters terminal events, skips absent URLs and already-successful deliveries, applies a timeout and bounded exponential retry, and records every attempt. `408`, `429`, network errors, and `5xx` are retryable; other `4xx` responses are permanent. `Idempotency-Key: <eventId>` lets recipients deduplicate the unavoidable publish/ack crash window. Callback logs contain identifiers and error classes, not claims or credentials. The receiver contract is documented in [`src/openapi/callbacks.openapi.yaml`](src/openapi/callbacks.openapi.yaml). OpenAPI describes this HTTP callback only; protobuf remains the correct contract for the gRPC-only service.
+The callback consumer filters terminal events, skips absent URLs and already-successful deliveries, applies a timeout and bounded exponential retry, and records every physical attempt. Before network I/O it locks the event, allocates the next attempt number in Postgres, and inserts a `pending` delivery row; completion changes that same row to `success` or `failed`. A process crash therefore leaves an auditable pending attempt, and Kafka redelivery allocates a new monotonic attempt rather than overwriting or reusing loop-local numbering. `408`, `429`, network errors, and `5xx` are retryable; other `4xx` responses are permanent. `Idempotency-Key: <eventId>` lets recipients deduplicate the unavoidable publish/ack crash window. Callback logs contain identifiers and error classes, not claims or credentials. The receiver contract is documented in [`src/openapi/callbacks.openapi.yaml`](src/openapi/callbacks.openapi.yaml). OpenAPI describes this HTTP callback only; protobuf remains the correct contract for the gRPC-only service.
 
 Callback destinations are treated as untrusted. Submission rejects credentials in URLs, unsupported schemes, localhost, and literal private/reserved addresses. Delivery resolves every hostname, rejects the destination if any answer is non-public, and pins an approved address into the HTTP/TLS connection. Redirects are not followed, which prevents redirect-based SSRF; production should additionally enforce network-level egress policy.
 
@@ -248,11 +250,11 @@ Application and framework logs are newline-delimited JSON. Operational records u
 
 The typed schema in [`src/database/schema.ts`](src/database/schema.ts) is the source of truth. Drizzle Kit generates reviewable SQL such as [`drizzle/20260721084544_initial.sql`](drizzle/20260721084544_initial.sql), and the migration runner applies it while maintaining Drizzle's migration journal. It creates:
 
-- `credential_requests`: current materialized request state and unique idempotency key;
+- `credential_requests`: current materialized request state, unique idempotency key, and independently stored request fingerprint;
 - `pipeline_steps`: one row per request/step with a unique pair constraint;
 - `pipeline_events`: canonical append-only event history;
 - `outbox`: leased, retryable Postgres-to-Kafka delivery;
-- `callback_deliveries`: attempt audit with at most one successful delivery per event.
+- `callback_deliveries`: monotonic, crash-auditable attempt records with at most one successful delivery per event.
 
 Foreign keys, enums, checks, partial indexes, and uniqueness constraints protect invariants even if multiple service replicas race.
 
