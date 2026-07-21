@@ -1,8 +1,46 @@
+import { join } from 'path';
 import { NestFactory } from '@nestjs/core';
+import { MicroserviceOptions, Transport } from '@nestjs/microservices';
 import { AppModule } from './app.module';
+import { config } from './config';
+import { StructuredLogger } from './observability/structured-logger';
 
-async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
-  await app.listen(process.env.PORT ?? 3000);
+const logger = new StructuredLogger('Bootstrap');
+
+async function bootstrap(): Promise<void> {
+  if (['api', 'all'].includes(config.role)) {
+    const app = await NestFactory.createMicroservice<MicroserviceOptions>(
+      AppModule,
+      {
+        logger,
+        transport: Transport.GRPC,
+        options: {
+          package: 'credential.v1',
+          protoPath: join(__dirname, 'proto/credential_pipeline.proto'),
+          url: config.grpcUrl,
+          loader: {
+            keepCase: false,
+            longs: Number,
+            defaults: true,
+            oneofs: true,
+          },
+        },
+      },
+    );
+    app.enableShutdownHooks();
+    await app.listen();
+    return;
+  }
+  const app = await NestFactory.createApplicationContext(AppModule, {
+    logger,
+  });
+  app.enableShutdownHooks();
 }
-bootstrap();
+void bootstrap().catch((error: unknown) => {
+  logger.fatal({
+    event: 'bootstrap_failed',
+    errorType: error instanceof Error ? error.name : 'UnknownError',
+    errorMessage: error instanceof Error ? error.message : String(error),
+  });
+  process.exitCode = 1;
+});
