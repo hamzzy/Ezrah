@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run lint
+      - run: npm run build
+      - run: npm run db:check
+      - run: npm test -- --runInBand
+      - run: npm audit --omit=dev --audit-level=critical
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: credential
+          POSTGRES_PASSWORD: credential
+          POSTGRES_DB: credential_pipeline_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U credential -d credential_pipeline_test"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://credential:credential@localhost:5432/credential_pipeline_test
+      DATABASE_URL: postgres://credential:credential@localhost:5432/credential_pipeline_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run db:migrate:runtime
+      - run: npm run test:integration -- --runInBand
+
+  end-to-end:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - name: Start deterministic pipeline
+        run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d --build
+      - run: npm run test:e2e -- --runInBand
+      - name: Collect service logs
+        if: failure()
+        run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml logs --no-color
+      - name: Stop pipeline
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml down -v
