@@ -29,28 +29,106 @@ IDENTITY_FAILURE_RATE=0 SIGNING_FAILURE_RATE=0 docker compose up --build
 
 Stop with `docker compose down`; add `-v` only when you intentionally want to remove persisted database state.
 
-### API examples
+## Test through the gRPC API
 
-The protobuf is loaded at runtime, so this implementation has no generated client artifacts or protobuf-generation command. Nest copies the contract into `dist/proto` during the build.
+This service intentionally has no REST endpoint. Test it with `grpcurl` or a gRPC client such as Postman. The protobuf is loaded at runtime, so no generated client code is required; Nest copies the contract into `dist/proto` during the build.
+
+Install `grpcurl` if needed (`brew install grpcurl` on macOS), start the stack, and run the commands below from the repository root. Use a new idempotency key when repeating a scenario against the same persisted database.
+
+### 1. Submit a valid request
 
 ```bash
-# Read the current materialized state
-grpcurl -plaintext -import-path src/proto -proto credential_pipeline.proto \
-  -d '{"requestId":"<REQUEST_ID>"}' \
-  localhost:50051 credential.v1.CredentialPipeline/GetRequestStatus
-
-# Replay from sequence zero, then continue tailing live events
-grpcurl -plaintext -import-path src/proto -proto credential_pipeline.proto \
-  -d '{"requestId":"<REQUEST_ID>","afterSequenceNumber":0}' \
-  localhost:50051 credential.v1.CredentialPipeline/WatchRequest
-
-# Re-drive only the failed step; non-failed requests are rejected
-grpcurl -plaintext -import-path src/proto -proto credential_pipeline.proto \
-  -d '{"requestId":"<FAILED_REQUEST_ID>"}' \
-  localhost:50051 credential.v1.CredentialPipeline/RetryRequest
+grpcurl -plaintext \
+  -import-path src/proto \
+  -proto credential_pipeline.proto \
+  -d '{
+    "subjectDid":"did:polygon:0xabc123",
+    "credentialType":"EmploymentCredential",
+    "claimsJson":"{\"employerName\":\"Ezrah\",\"jobTitle\":\"Engineer\",\"startDate\":\"2026-07-21\"}",
+    "idempotencyKey":"manual-success-1"
+  }' \
+  localhost:50051 \
+  credential.v1.CredentialPipeline/SubmitCredentialRequest
 ```
 
-A successful first attempt emits `REQUEST_ACCEPTED`, followed by one `STEP_STARTED` and `STEP_COMPLETED` pair for each of the three steps, then `REQUEST_COMPLETED`. A failed attempt emits `STEP_FAILED` and `REQUEST_FAILED`. An explicit retry emits `REQUEST_RETRY_ACCEPTED` with the incremented attempt before re-entering only the failed step.
+The acknowledgement is immediate and contains a `requestId`. Copy that value for the remaining commands; processing continues asynchronously.
+
+### 2. Watch progress in real time
+
+```bash
+grpcurl -plaintext \
+  -import-path src/proto \
+  -proto credential_pipeline.proto \
+  -d '{"requestId":"<REQUEST_ID>","afterSequenceNumber":0}' \
+  localhost:50051 \
+  credential.v1.CredentialPipeline/WatchRequest
+```
+
+The call first replays durable events after the supplied sequence and then continues streaming new events. A successful first attempt produces:
+
+```text
+REQUEST_ACCEPTED
+STEP_STARTED    IDENTITY_VERIFICATION
+STEP_COMPLETED  IDENTITY_VERIFICATION
+STEP_STARTED    CLAIMS_VALIDATION
+STEP_COMPLETED  CLAIMS_VALIDATION
+STEP_STARTED    CREDENTIAL_SIGNING
+STEP_COMPLETED  CREDENTIAL_SIGNING
+REQUEST_COMPLETED
+```
+
+The stream remains open for future events; stop it with `Ctrl+C` after observing the terminal event.
+
+### 3. Read the materialized status
+
+```bash
+grpcurl -plaintext \
+  -import-path src/proto \
+  -proto credential_pipeline.proto \
+  -d '{"requestId":"<REQUEST_ID>"}' \
+  localhost:50051 \
+  credential.v1.CredentialPipeline/GetRequestStatus
+```
+
+A completed request returns `status: "COMPLETED"` and `signedCredentialJson`.
+
+### 4. Verify duplicate submission handling
+
+Run the submit command from step 1 again without changing `manual-success-1`. It returns the same `requestId` with `duplicate: true` and does not enqueue a second pipeline.
+
+### 5. Verify failure and resume-from-failure
+
+This request passes synchronous required-field validation and identity verification, then fails deterministically in claims validation because `startDate` is not a valid date:
+
+```bash
+grpcurl -plaintext \
+  -import-path src/proto \
+  -proto credential_pipeline.proto \
+  -d '{
+    "subjectDid":"did:polygon:0xabc456",
+    "credentialType":"EmploymentCredential",
+    "claimsJson":"{\"employerName\":\"Ezrah\",\"jobTitle\":\"Engineer\",\"startDate\":\"not-a-date\"}",
+    "idempotencyKey":"manual-failure-1"
+  }' \
+  localhost:50051 \
+  credential.v1.CredentialPipeline/SubmitCredentialRequest
+```
+
+Watch its returned ID as in step 2. The stream ends that attempt with `STEP_FAILED` for `CLAIMS_VALIDATION`, followed by `REQUEST_FAILED`. Then request an explicit retry:
+
+```bash
+grpcurl -plaintext \
+  -import-path src/proto \
+  -proto credential_pipeline.proto \
+  -d '{"requestId":"<FAILED_REQUEST_ID>"}' \
+  localhost:50051 \
+  credential.v1.CredentialPipeline/RetryRequest
+```
+
+The response reports `attempt: 2`. Replay the event stream again to see `REQUEST_RETRY_ACCEPTED` and a new `CLAIMS_VALIDATION` attempt without another identity-verification event. Because request input is immutable and this example remains invalid, the claims step fails again; the purpose of this scenario is to demonstrate that completed steps do not re-run.
+
+In Postman, create a gRPC request for `localhost:50051`, import [`src/proto/credential_pipeline.proto`](src/proto/credential_pipeline.proto), and use plaintext transport. The four available methods are `SubmitCredentialRequest`, `GetRequestStatus`, `WatchRequest`, and `RetryRequest`.
+
 
 ## Architecture and boundaries
 
@@ -71,15 +149,17 @@ The implementation intentionally sends initial and downstream step commands thro
 
 ### Topics and groups
 
-| Topic                               | Key        | Consumer group                  |
-| ----------------------------------- | ---------- | ------------------------------- |
+| Topic                                 | Key        | Consumer group                    |
+| ------------------------------------- | ---------- | --------------------------------- |
 | `credentials.identity-verification` | request ID | `identity-verification-workers` |
 | `credentials.claims-validation`     | request ID | `claims-validation-workers`     |
 | `credentials.credential-signing`    | request ID | `credential-signing-workers`    |
 | `credentials.pipeline-events`       | request ID | `callback-dispatcher`           |
-| each step topic + `.dlq`            | request ID | operations/manual replay        |
+| each step topic +`.dlq`             | request ID | operations/manual replay          |
 
 There is one topic and one consumer group per step so partition count and worker replicas can scale independently. All messages use `requestId` as the Kafka key, preserving per-request partition order. Compose creates six partitions per topic; production replication factors and retention are deployment concerns.
+
+Consumers use the earliest offset only when their group has no committed position, preventing a first-start race where the relay publishes before the first worker joins. Established groups resume from committed offsets. Replaying into a new group is safe because workers guard transitions against authoritative Postgres state and callback delivery is idempotent by event ID.
 
 Expected business failures are persisted as `STEP_FAILED` and `REQUEST_FAILED`; they are never concealed inside Kafka retry loops. Infrastructure exceptions receive three bounded attempts with exponential backoff and then go to the step-specific DLQ.
 
@@ -99,11 +179,19 @@ Kafka delivery is at least once. Each command carries its request attempt. Worke
 
 `REQUEST_RETRY_ACCEPTED` is a documented extension to the architecture's initial event union. The implementation brief requires the new attempt to be observable immediately, and none of the original event types represented that transition accurately.
 
-### Event ordering and real-time observation
+### Pipeline event schema
 
 Every event uses one envelope: `eventId`, `requestId`, monotonic `sequenceNumber`, `type`, optional `step`, `attempt`, timestamp, and type-specific payload. A transaction locks the parent request before computing the next sequence, and `(request_id, sequence_number)` is unique.
 
+The common envelope makes every event independently attributable, ordered, and safe to deduplicate. `eventId` provides delivery identity, `requestId` provides correlation and the Kafka partition key, `sequenceNumber` defines the canonical per-request order, and `attempt` separates an explicit retry from stale work belonging to an earlier attempt. Keeping type-specific data inside `payload` allows event details to evolve without changing the fields consumers need for routing and state reconstruction.
+
+The event stream reconstructs the complete pipeline lifecycle—current phase, completed and failed steps, attempt boundaries, failure details, and final credential—but deliberately does not reproduce the complete sensitive request document. Claims remain in Postgres and are excluded from progress events to avoid expanding their distribution through Kafka, callbacks, and long-lived observers. An authorized caller that needs the materialized outcome can use `GetRequestStatus`; the original submitter already possesses the submitted claims.
+
+### Real-time observation and alternatives considered
+
 `WatchRequest` subscribes to Postgres notifications before replaying durable events. Notifications contain only a request ID/event cursor and are wake-up signals, never event data. The watcher queries by sequence cursor, performs catch-up again after subscription, detects gaps, and unsubscribes on client cancellation. `GetRequestStatus` is the polling fallback.
+
+The selected design combines a server-streaming gRPC API with durable Postgres replay and `LISTEN`/`NOTIFY` wake-ups. Polling alone would be simpler but would add observation latency and repeated database reads. Giving upstream callers direct Kafka access would preserve durability but would expose internal topics, credentials, offsets, and consumer-group lifecycle. In-memory pub/sub would be low latency but could neither survive process restarts nor replay missed events. Postgres notifications provide low-latency wake-ups without becoming a source of truth; if a notification is lost, the next catch-up query still reads the canonical event history.
 
 ### Outbox and callbacks
 
@@ -135,8 +223,8 @@ Example terminal callback body:
 
 Each process exposes Prometheus text format on `GET /metrics` over a dedicated internal listener. Compose binds the endpoints to loopback only:
 
-| Process             | Local endpoint                  |
-| ------------------- | ------------------------------- |
+| Process             | Local endpoint                    |
+| ------------------- | --------------------------------- |
 | API                 | `http://localhost:9464/metrics` |
 | outbox relay        | `http://localhost:9465/metrics` |
 | identity worker     | `http://localhost:9466/metrics` |
@@ -194,22 +282,22 @@ PROCESS_ROLE=callback npm run start:prod
 
 ### Environment reference
 
-| Variable                | Default                   | Purpose                                                                    |
-| ----------------------- | ------------------------- | -------------------------------------------------------------------------- |
-| `PROCESS_ROLE`          | `all`                     | `api`, `outbox`, `identity`, `claims`, `signing`, `callback`, or all roles |
-| `GRPC_URL`              | `0.0.0.0:50051`           | gRPC bind address                                                          |
-| `DATABASE_URL`          | local credential database | Postgres connection string                                                 |
-| `KAFKA_BROKERS`         | `localhost:9092`          | comma-separated Kafka brokers                                              |
-| `KAFKA_CLIENT_ID`       | `credential-pipeline`     | Kafka client identifier                                                    |
-| `SIMULATED_DELAY_MS`    | `300`                     | simulated I/O step latency                                                 |
-| `IDENTITY_FAILURE_RATE` | `0.1`                     | simulated identity business-failure probability                            |
-| `SIGNING_FAILURE_RATE`  | `0.1`                     | simulated signing business-failure probability                             |
-| `OUTBOX_BATCH_SIZE`     | `50`                      | maximum rows claimed by one relay poll                                     |
-| `CALLBACK_TIMEOUT_MS`   | `5000`                    | callback request deadline                                                  |
-| `CALLBACK_MAX_ATTEMPTS` | `5`                       | bounded callback delivery attempts                                         |
-| `METRICS_ENABLED`       | `true`                    | enable the internal Prometheus listener                                    |
-| `METRICS_HOST`          | `0.0.0.0`                 | metrics bind address inside the process/container                          |
-| `METRICS_PORT`          | `9464`                    | metrics listener port                                                      |
+| Variable                  | Default                   | Purpose                                                                                |
+| ------------------------- | ------------------------- | -------------------------------------------------------------------------------------- |
+| `PROCESS_ROLE`          | `all`                   | `api`, `outbox`, `identity`, `claims`, `signing`, `callback`, or all roles |
+| `GRPC_URL`              | `0.0.0.0:50051`         | gRPC bind address                                                                      |
+| `DATABASE_URL`          | local credential database | Postgres connection string                                                             |
+| `KAFKA_BROKERS`         | `localhost:9092`        | comma-separated Kafka brokers                                                          |
+| `KAFKA_CLIENT_ID`       | `credential-pipeline`   | Kafka client identifier                                                                |
+| `SIMULATED_DELAY_MS`    | `300`                   | simulated I/O step latency                                                             |
+| `IDENTITY_FAILURE_RATE` | `0.1`                   | simulated identity business-failure probability                                        |
+| `SIGNING_FAILURE_RATE`  | `0.1`                   | simulated signing business-failure probability                                         |
+| `OUTBOX_BATCH_SIZE`     | `50`                    | maximum rows claimed by one relay poll                                                 |
+| `CALLBACK_TIMEOUT_MS`   | `5000`                  | callback request deadline                                                              |
+| `CALLBACK_MAX_ATTEMPTS` | `5`                     | bounded callback delivery attempts                                                     |
+| `METRICS_ENABLED`       | `true`                  | enable the internal Prometheus listener                                                |
+| `METRICS_HOST`          | `0.0.0.0`               | metrics bind address inside the process/container                                      |
+| `METRICS_PORT`          | `9464`                  | metrics listener port                                                                  |
 
 After changing the schema, run `npm run db:generate` and review the generated SQL before applying it. `npm run db:check` validates migration snapshot consistency. Drizzle handles typed transactions and ordinary queries; the dedicated Postgres `LISTEN/NOTIFY` connection deliberately continues to use `pg` because it is a long-lived notification transport rather than a query.
 
@@ -234,7 +322,7 @@ GitHub Actions runs formatting, linting, compilation, migration consistency, uni
 
 - Identity resolution, claim checks, and credential signing are deliberately simulated; there is no signing-key material in this repository.
 - Compose uses single-node development Kafka and Postgres without TLS, authentication, replication, or high availability.
-- Kafka commands/events use validated JSON rather than schema-registry-enforced Protobuf or Avro.
+- Kafka commands/events use JSON with explicit runtime decoders at every consumer boundary rather than schema-registry-enforced Protobuf or Avro. Invalid envelopes are counted and discarded safely; invalid or misrouted step commands are also written to a step-specific DLQ.
 - `LISTEN`/`NOTIFY` is suitable for this scope but would need load testing or a dedicated fan-out tier for very high watcher counts.
 - Kafka consumer lag should be scraped from the broker/consumer-group plane with a Kafka exporter in production; this repository exposes application outcome and DLQ metrics.
 - Automated business retry and CDC are intentionally documented evolutions, not baseline behavior. The submitted architecture requires visible business failures, explicit `RetryRequest`, and the transactional outbox relay.
