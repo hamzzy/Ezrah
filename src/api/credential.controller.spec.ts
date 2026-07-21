@@ -133,4 +133,57 @@ describe('CredentialController WatchRequest', () => {
 
     expect(requestEvents.observed).toBe(false);
   });
+
+  it.each(['getStatus', 'retry'] as const)(
+    'rejects an invalid request ID in %s before querying Postgres',
+    async (method) => {
+      let error: unknown;
+      try {
+        await controller[method]({ requestId: '<REQUEST_ID>' });
+      } catch (caught) {
+        error = caught;
+      }
+
+      expect((error as { getError(): { code: number } }).getError()).toEqual({
+        code: grpcStatus.INVALID_ARGUMENT,
+        message: 'requestId must be a valid UUID',
+      });
+      expect(repository.getRequest).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects an invalid WatchRequest ID before creating the stream', () => {
+    let error: unknown;
+    try {
+      controller.watch({ requestId: '<REQUEST_ID>' });
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect((error as { getError(): { code: number } }).getError()).toEqual({
+      code: grpcStatus.INVALID_ARGUMENT,
+      message: 'requestId must be a valid UUID',
+    });
+    expect(repository.getRequest).not.toHaveBeenCalled();
+    expect(requestEvents.observed).toBe(false);
+  });
+
+  it.each([-1, 1.5])(
+    'rejects invalid WatchRequest cursor %s before creating the stream',
+    (afterSequenceNumber) => {
+      let error: unknown;
+      try {
+        controller.watch({ requestId, afterSequenceNumber });
+      } catch (caught) {
+        error = caught;
+      }
+
+      expect((error as { getError(): { code: number } }).getError()).toEqual({
+        code: grpcStatus.INVALID_ARGUMENT,
+        message: 'afterSequenceNumber must be a non-negative integer',
+      });
+      expect(repository.getRequest).not.toHaveBeenCalled();
+      expect(requestEvents.observed).toBe(false);
+    },
+  );
 });

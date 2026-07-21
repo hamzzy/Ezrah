@@ -41,25 +41,38 @@ export function deriveIdempotencyKey(input: SubmitInput): string {
 }
 
 export function validateSubmission(input: SubmitInput): CredentialType {
-  if (!input.subjectDid?.trim() || !input.subjectDid.startsWith('did:')) {
-    throw new ValidationError('subjectDid must be a non-empty DID');
+  if (
+    typeof input.subjectDid !== 'string' ||
+    !/^did:[a-z0-9]+:[^\s:]+(?::[^\s:]+)*$/.test(input.subjectDid)
+  ) {
+    throw new ValidationError(
+      'subjectDid must use did:<method>:<method-specific-id> format',
+    );
   }
   if (!credentialTypes.includes(input.credentialType as CredentialType)) {
     throw new ValidationError(
       `Unsupported credential type: ${input.credentialType}`,
     );
   }
-  if (!input.claims || typeof input.claims !== 'object') {
+  if (
+    !input.claims ||
+    typeof input.claims !== 'object' ||
+    Array.isArray(input.claims)
+  ) {
     throw new ValidationError('claims must be an object');
   }
   const credentialType = input.credentialType as CredentialType;
   const missing = requiredClaims[credentialType].filter((field) => {
     const value = input.claims[field];
-    return value === undefined || value === null || value === '';
+    return (
+      value === undefined ||
+      value === null ||
+      (typeof value === 'string' && value.trim() === '')
+    );
   });
   if (missing.length)
     throw new ValidationError(`Missing required claims: ${missing.join(', ')}`);
-  if (input.callbackUrl) {
+  if (input.callbackUrl !== undefined) {
     try {
       parseCallbackUrl(input.callbackUrl);
     } catch (error) {
@@ -67,6 +80,15 @@ export function validateSubmission(input: SubmitInput): CredentialType {
         throw new ValidationError(error.message);
       }
       throw error;
+    }
+  }
+  if (input.idempotencyKey !== undefined) {
+    const key = input.idempotencyKey.trim();
+    if (!key) throw new ValidationError('idempotencyKey must not be blank');
+    if (key.length > 255) {
+      throw new ValidationError(
+        'idempotencyKey must be at most 255 characters',
+      );
     }
   }
   return credentialType;

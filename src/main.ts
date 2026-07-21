@@ -2,6 +2,7 @@ import { join } from 'path';
 import { NestFactory } from '@nestjs/core';
 import { MicroserviceOptions, Transport } from '@nestjs/microservices';
 import { AppModule } from './app.module';
+import { GrpcExceptionFilter } from './api/grpc-exception.filter';
 import { config } from './config';
 import { StructuredLogger } from './observability/structured-logger';
 
@@ -27,6 +28,7 @@ async function bootstrap(): Promise<void> {
         },
       },
     );
+    app.useGlobalFilters(new GrpcExceptionFilter());
     app.enableShutdownHooks();
     await app.listen();
     return;

@@ -33,6 +33,58 @@ describe('credential validation', () => {
     ).toThrow(ValidationError);
   });
 
+  it.each([
+    ['', 'subjectDid must use did:<method>:<method-specific-id> format'],
+    [
+      'did:polygon',
+      'subjectDid must use did:<method>:<method-specific-id> format',
+    ],
+    [
+      'did:Polygon:abc',
+      'subjectDid must use did:<method>:<method-specific-id> format',
+    ],
+    [
+      'did:polygon:bad value',
+      'subjectDid must use did:<method>:<method-specific-id> format',
+    ],
+  ])('rejects malformed subject DID %j', (subjectDid, message) => {
+    expect(() => validateSubmission({ ...valid, subjectDid })).toThrow(message);
+  });
+
+  it('rejects arrays as claim documents', () => {
+    expect(() =>
+      validateSubmission({
+        ...valid,
+        claims: [] as unknown as Record<string, unknown>,
+      }),
+    ).toThrow('claims must be an object');
+  });
+
+  it('treats whitespace-only required string claims as missing', () => {
+    expect(() =>
+      validateSubmission({
+        ...valid,
+        claims: { ...valid.claims, jobTitle: '   ' },
+      }),
+    ).toThrow('Missing required claims: jobTitle');
+  });
+
+  it.each([
+    ['', 'idempotencyKey must not be blank'],
+    ['   ', 'idempotencyKey must not be blank'],
+    ['x'.repeat(256), 'idempotencyKey must be at most 255 characters'],
+  ])('rejects invalid idempotency key %j', (idempotencyKey, message) => {
+    expect(() => validateSubmission({ ...valid, idempotencyKey })).toThrow(
+      message,
+    );
+  });
+
+  it('rejects an explicitly supplied empty callback URL', () => {
+    expect(() => validateSubmission({ ...valid, callbackUrl: '' })).toThrow(
+      'callbackUrl must be a valid HTTP(S) URL',
+    );
+  });
+
   it('canonicalizes nested objects independently of key order', () => {
     expect(canonicalize({ b: 2, a: { d: 4, c: 3 } })).toBe(
       canonicalize({ a: { c: 3, d: 4 }, b: 2 }),

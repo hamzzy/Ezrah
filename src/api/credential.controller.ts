@@ -3,6 +3,7 @@ import { Controller } from '@nestjs/common';
 import { GrpcMethod, RpcException } from '@nestjs/microservices';
 import { Observable, Subscription } from 'rxjs';
 import { PipelineRepository } from '../database/pipeline.repository';
+import { isUuid } from '../domain/identifier';
 import { PipelineEvent, RequestRecord, SubmitInput } from '../domain/model';
 import { ValidationError } from '../domain/validation';
 import { NotificationService } from '../observation/notification.service';
@@ -58,6 +59,31 @@ export class CredentialController {
     return new RpcException({ code, message });
   }
 
+  private requestId(value: string): string {
+    if (!isUuid(value)) {
+      this.logger.warn({
+        event: 'credential_request_lookup_rejected',
+        reason: 'invalid_request_id',
+      });
+      throw this.rpc(
+        grpcStatus.INVALID_ARGUMENT,
+        'requestId must be a valid UUID',
+      );
+    }
+    return value;
+  }
+
+  private eventCursor(value: number | undefined): number {
+    const cursor = value ?? 0;
+    if (!Number.isInteger(cursor) || cursor < 0) {
+      throw this.rpc(
+        grpcStatus.INVALID_ARGUMENT,
+        'afterSequenceNumber must be a non-negative integer',
+      );
+    }
+    return cursor;
+  }
+
   @GrpcMethod('CredentialPipeline', 'SubmitCredentialRequest')
   async submit(message: SubmitRequest): Promise<StatusResponse> {
     let claims: Record<string, unknown>;
@@ -80,8 +106,10 @@ export class CredentialController {
       subjectDid: message.subjectDid,
       credentialType: message.credentialType,
       claims,
-      ...(message.callbackUrl ? { callbackUrl: message.callbackUrl } : {}),
-      ...(message.idempotencyKey
+      ...(message.callbackUrl !== undefined
+        ? { callbackUrl: message.callbackUrl }
+        : {}),
+      ...(message.idempotencyKey !== undefined
         ? { idempotencyKey: message.idempotencyKey }
         : {}),
     };
@@ -111,16 +139,18 @@ export class CredentialController {
 
   @GrpcMethod('CredentialPipeline', 'GetRequestStatus')
   async getStatus(message: IdRequest): Promise<StatusResponse> {
-    const request = await this.repository.getRequest(message.requestId);
+    const requestId = this.requestId(message.requestId);
+    const request = await this.repository.getRequest(requestId);
     if (!request) throw this.rpc(grpcStatus.NOT_FOUND, 'Request not found');
     return this.response(request);
   }
 
   @GrpcMethod('CredentialPipeline', 'RetryRequest')
   async retry(message: IdRequest): Promise<StatusResponse> {
-    const existing = await this.repository.getRequest(message.requestId);
+    const requestId = this.requestId(message.requestId);
+    const existing = await this.repository.getRequest(requestId);
     if (!existing) throw this.rpc(grpcStatus.NOT_FOUND, 'Request not found');
-    const retried = await this.repository.retry(message.requestId);
+    const retried = await this.repository.retry(requestId);
     if (!retried)
       throw this.rpc(
         grpcStatus.FAILED_PRECONDITION,
@@ -137,8 +167,10 @@ export class CredentialController {
 
   @GrpcMethod('CredentialPipeline', 'WatchRequest')
   watch(message: IdRequest): Observable<Record<string, unknown>> {
+    const requestId = this.requestId(message.requestId);
+    const initialCursor = this.eventCursor(message.afterSequenceNumber);
     return new Observable((subscriber) => {
-      let cursor = Math.max(0, message.afterSequenceNumber ?? 0);
+      let cursor = initialCursor;
       let reading = false;
       let rerun = false;
       let gapRetries = 0;
@@ -151,10 +183,7 @@ export class CredentialController {
         try {
           do {
             rerun = false;
-            const events = await this.repository.listEvents(
-              message.requestId,
-              cursor,
-            );
+            const events = await this.repository.listEvents(requestId, cursor);
             for (const event of events) {
               if (event.sequenceNumber !== cursor + 1 && cursor !== 0) {
                 if (gapRetries >= 1) {
@@ -181,16 +210,16 @@ export class CredentialController {
       // Subscribe before replay. The final catch-up triggered immediately afterwards
       // closes the replay-to-live handoff race using the durable sequence cursor.
       const subscription: Subscription =
-        this.notifications.requestEvents.subscribe((requestId) => {
-          if (requestId === message.requestId) void catchUp();
+        this.notifications.requestEvents.subscribe((notifiedRequestId) => {
+          if (notifiedRequestId === requestId) void catchUp();
         });
       this.logger.log({
         event: 'request_watch_opened',
-        requestId: message.requestId,
+        requestId,
         afterSequenceNumber: cursor,
       });
       void this.repository
-        .getRequest(message.requestId)
+        .getRequest(requestId)
         .then((request) => {
           if (!request)
             subscriber.error(
@@ -203,7 +232,7 @@ export class CredentialController {
         subscription.unsubscribe();
         this.logger.log({
           event: 'request_watch_closed',
-          requestId: message.requestId,
+          requestId,
           lastSequenceNumber: cursor,
         });
       };
