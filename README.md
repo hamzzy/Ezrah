@@ -129,7 +129,6 @@ The response reports `attempt: 2`. Replay the event stream again to see `REQUEST
 
 In Postman, create a gRPC request for `localhost:50051`, import [`src/proto/credential_pipeline.proto`](src/proto/credential_pipeline.proto), and use plaintext transport. The four available methods are `SubmitCredentialRequest`, `GetRequestStatus`, `WatchRequest`, and `RetryRequest`.
 
-
 ## Architecture and boundaries
 
 ```text
@@ -149,13 +148,13 @@ The implementation intentionally sends initial and downstream step commands thro
 
 ### Topics and groups
 
-| Topic                                 | Key        | Consumer group                    |
-| ------------------------------------- | ---------- | --------------------------------- |
+| Topic                               | Key        | Consumer group                  |
+| ----------------------------------- | ---------- | ------------------------------- |
 | `credentials.identity-verification` | request ID | `identity-verification-workers` |
 | `credentials.claims-validation`     | request ID | `claims-validation-workers`     |
 | `credentials.credential-signing`    | request ID | `credential-signing-workers`    |
 | `credentials.pipeline-events`       | request ID | `callback-dispatcher`           |
-| each step topic +`.dlq`             | request ID | operations/manual replay          |
+| each step topic +`.dlq`             | request ID | operations/manual replay        |
 
 There is one topic and one consumer group per step so partition count and worker replicas can scale independently. All messages use `requestId` as the Kafka key, preserving per-request partition order. Compose creates six partitions per topic; production replication factors and retention are deployment concerns.
 
@@ -223,8 +222,8 @@ Example terminal callback body:
 
 Each process exposes Prometheus text format on `GET /metrics` over a dedicated internal listener. Compose binds the endpoints to loopback only:
 
-| Process             | Local endpoint                    |
-| ------------------- | --------------------------------- |
+| Process             | Local endpoint                  |
+| ------------------- | ------------------------------- |
 | API                 | `http://localhost:9464/metrics` |
 | outbox relay        | `http://localhost:9465/metrics` |
 | identity worker     | `http://localhost:9466/metrics` |
@@ -282,22 +281,22 @@ PROCESS_ROLE=callback npm run start:prod
 
 ### Environment reference
 
-| Variable                  | Default                   | Purpose                                                                                |
-| ------------------------- | ------------------------- | -------------------------------------------------------------------------------------- |
-| `PROCESS_ROLE`          | `all`                   | `api`, `outbox`, `identity`, `claims`, `signing`, `callback`, or all roles |
-| `GRPC_URL`              | `0.0.0.0:50051`         | gRPC bind address                                                                      |
-| `DATABASE_URL`          | local credential database | Postgres connection string                                                             |
-| `KAFKA_BROKERS`         | `localhost:9092`        | comma-separated Kafka brokers                                                          |
-| `KAFKA_CLIENT_ID`       | `credential-pipeline`   | Kafka client identifier                                                                |
-| `SIMULATED_DELAY_MS`    | `300`                   | simulated I/O step latency                                                             |
-| `IDENTITY_FAILURE_RATE` | `0.1`                   | simulated identity business-failure probability                                        |
-| `SIGNING_FAILURE_RATE`  | `0.1`                   | simulated signing business-failure probability                                         |
-| `OUTBOX_BATCH_SIZE`     | `50`                    | maximum rows claimed by one relay poll                                                 |
-| `CALLBACK_TIMEOUT_MS`   | `5000`                  | callback request deadline                                                              |
-| `CALLBACK_MAX_ATTEMPTS` | `5`                     | bounded callback delivery attempts                                                     |
-| `METRICS_ENABLED`       | `true`                  | enable the internal Prometheus listener                                                |
-| `METRICS_HOST`          | `0.0.0.0`               | metrics bind address inside the process/container                                      |
-| `METRICS_PORT`          | `9464`                  | metrics listener port                                                                  |
+| Variable                | Default                   | Purpose                                                                    |
+| ----------------------- | ------------------------- | -------------------------------------------------------------------------- |
+| `PROCESS_ROLE`          | `all`                     | `api`, `outbox`, `identity`, `claims`, `signing`, `callback`, or all roles |
+| `GRPC_URL`              | `0.0.0.0:50051`           | gRPC bind address                                                          |
+| `DATABASE_URL`          | local credential database | Postgres connection string                                                 |
+| `KAFKA_BROKERS`         | `localhost:9092`          | comma-separated Kafka brokers                                              |
+| `KAFKA_CLIENT_ID`       | `credential-pipeline`     | Kafka client identifier                                                    |
+| `SIMULATED_DELAY_MS`    | `300`                     | simulated I/O step latency                                                 |
+| `IDENTITY_FAILURE_RATE` | `0.1`                     | simulated identity business-failure probability                            |
+| `SIGNING_FAILURE_RATE`  | `0.1`                     | simulated signing business-failure probability                             |
+| `OUTBOX_BATCH_SIZE`     | `50`                      | maximum rows claimed by one relay poll                                     |
+| `CALLBACK_TIMEOUT_MS`   | `5000`                    | callback request deadline                                                  |
+| `CALLBACK_MAX_ATTEMPTS` | `5`                       | bounded callback delivery attempts                                         |
+| `METRICS_ENABLED`       | `true`                    | enable the internal Prometheus listener                                    |
+| `METRICS_HOST`          | `0.0.0.0`                 | metrics bind address inside the process/container                          |
+| `METRICS_PORT`          | `9464`                    | metrics listener port                                                      |
 
 After changing the schema, run `npm run db:generate` and review the generated SQL before applying it. `npm run db:check` validates migration snapshot consistency. Drizzle handles typed transactions and ordinary queries; the dedicated Postgres `LISTEN/NOTIFY` connection deliberately continues to use `pg` because it is a long-lived notification transport rather than a query.
 
