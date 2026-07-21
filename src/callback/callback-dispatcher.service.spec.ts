@@ -252,7 +252,51 @@ describe('CallbackDispatcherService', () => {
   it('filters non-terminal events before callback lookup', async () => {
     config.role = 'callback';
     let handler:
-      ((payload: { message: { value: Buffer } }) => Promise<void>) | undefined;
+      | ((payload: {
+          message: { value: Buffer; key: Buffer };
+        }) => Promise<void>)
+      | undefined;
+    const consumer = {
+      connect: jest.fn().mockResolvedValue(undefined),
+      subscribe: jest.fn().mockResolvedValue(undefined),
+      run: jest.fn().mockImplementation(async ({ eachMessage }) => {
+        handler = eachMessage as typeof handler;
+      }),
+      disconnect: jest.fn().mockResolvedValue(undefined),
+    };
+    kafka.kafka.consumer.mockReturnValue(consumer);
+    await service.onModuleInit();
+
+    expect(consumer.subscribe).toHaveBeenCalledWith({
+      topic: 'credentials.pipeline-events',
+      fromBeginning: true,
+    });
+
+    await handler!({
+      message: {
+        key: Buffer.from(event.requestId),
+        value: Buffer.from(
+          JSON.stringify({
+            ...event,
+            type: 'STEP_COMPLETED',
+            step: 'CREDENTIAL_SIGNING',
+            payload: { durationMs: 10 },
+          }),
+        ),
+      },
+    });
+
+    expect(repository.callbackContext).not.toHaveBeenCalled();
+    await service.onApplicationShutdown();
+  });
+
+  it('counts and discards malformed Kafka events', async () => {
+    config.role = 'callback';
+    let handler:
+      | ((payload: {
+          message: { value: Buffer; key: Buffer };
+        }) => Promise<void>)
+      | undefined;
     const consumer = {
       connect: jest.fn().mockResolvedValue(undefined),
       subscribe: jest.fn().mockResolvedValue(undefined),
@@ -266,20 +310,26 @@ describe('CallbackDispatcherService', () => {
 
     await handler!({
       message: {
-        value: Buffer.from(
-          JSON.stringify({ ...event, type: 'STEP_COMPLETED' }),
-        ),
+        key: Buffer.from(event.requestId),
+        value: Buffer.from('{invalid'),
       },
     });
 
+    expect(metrics.recordConsumerFailure).toHaveBeenCalledWith(
+      'CALLBACK_DISPATCHER',
+      'malformed_message',
+    );
     expect(repository.callbackContext).not.toHaveBeenCalled();
     await service.onApplicationShutdown();
   });
 
-  it('counts and discards malformed Kafka events', async () => {
+  it('counts and discards structurally invalid Kafka events', async () => {
     config.role = 'callback';
     let handler:
-      ((payload: { message: { value: Buffer } }) => Promise<void>) | undefined;
+      | ((payload: {
+          message: { value: Buffer; key: Buffer };
+        }) => Promise<void>)
+      | undefined;
     const consumer = {
       connect: jest.fn().mockResolvedValue(undefined),
       subscribe: jest.fn().mockResolvedValue(undefined),
@@ -291,11 +341,49 @@ describe('CallbackDispatcherService', () => {
     kafka.kafka.consumer.mockReturnValue(consumer);
     await service.onModuleInit();
 
-    await handler!({ message: { value: Buffer.from('{invalid') } });
+    await handler!({
+      message: {
+        key: Buffer.from(event.requestId),
+        value: Buffer.from(JSON.stringify({ ...event, attempt: 0 })),
+      },
+    });
 
     expect(metrics.recordConsumerFailure).toHaveBeenCalledWith(
       'CALLBACK_DISPATCHER',
       'malformed_message',
+    );
+    expect(repository.callbackContext).not.toHaveBeenCalled();
+    await service.onApplicationShutdown();
+  });
+
+  it('counts and discards an event published under the wrong key', async () => {
+    config.role = 'callback';
+    let handler:
+      | ((payload: {
+          message: { value: Buffer; key: Buffer };
+        }) => Promise<void>)
+      | undefined;
+    const consumer = {
+      connect: jest.fn().mockResolvedValue(undefined),
+      subscribe: jest.fn().mockResolvedValue(undefined),
+      run: jest.fn().mockImplementation(async ({ eachMessage }) => {
+        handler = eachMessage as typeof handler;
+      }),
+      disconnect: jest.fn().mockResolvedValue(undefined),
+    };
+    kafka.kafka.consumer.mockReturnValue(consumer);
+    await service.onModuleInit();
+
+    await handler!({
+      message: {
+        key: Buffer.from('00000000-0000-4000-8000-000000000099'),
+        value: Buffer.from(JSON.stringify(event)),
+      },
+    });
+
+    expect(metrics.recordConsumerFailure).toHaveBeenCalledWith(
+      'CALLBACK_DISPATCHER',
+      'misrouted_message',
     );
     expect(repository.callbackContext).not.toHaveBeenCalled();
     await service.onApplicationShutdown();

@@ -10,6 +10,10 @@ import { RequestRecord, StepCommand, StepName } from '../domain/model';
 import { validateFullClaims, ValidationError } from '../domain/validation';
 import { KafkaService } from '../kafka/kafka.service';
 import {
+  decodeStepCommand,
+  InvalidKafkaMessageError,
+} from '../kafka/message-codec';
+import {
   ConsumerFailureReason,
   MetricsService,
 } from '../metrics/metrics.service';
@@ -44,7 +48,9 @@ export class StepExecutorService
     await this.consumer.connect();
     await this.consumer.subscribe({
       topic: topics[step],
-      fromBeginning: false,
+      // A new consumer group must not skip commands published before its first
+      // member joins. Existing groups still resume from their committed offsets.
+      fromBeginning: true,
     });
     await this.consumer.run({
       eachMessage: async ({ topic, partition, message }) => {
@@ -56,12 +62,16 @@ export class StepExecutorService
         };
         let command: StepCommand;
         try {
-          command = JSON.parse(message.value.toString()) as StepCommand;
-        } catch {
+          command = decodeStepCommand(message.value.toString());
+        } catch (error) {
           this.metrics.recordConsumerFailure(step, 'malformed_message');
           this.logger.warn({
             event: 'step_command_discarded',
             reason: 'malformed_message',
+            validationReason:
+              error instanceof InvalidKafkaMessageError
+                ? error.reason
+                : 'unknown',
             step,
             ...kafkaContext,
           });
@@ -75,21 +85,15 @@ export class StepExecutorService
         }
         if (
           command.step !== step ||
-          typeof command.requestId !== 'string' ||
-          !Number.isInteger(command.attempt)
+          message.key?.toString() !== command.requestId
         ) {
           this.metrics.recordConsumerFailure(step, 'misrouted_message');
           this.logger.warn({
             event: 'step_command_discarded',
             reason: 'misrouted_message',
-            requestId:
-              typeof command.requestId === 'string'
-                ? command.requestId
-                : undefined,
+            requestId: command.requestId,
             step,
-            attempt: Number.isInteger(command.attempt)
-              ? command.attempt
-              : undefined,
+            attempt: command.attempt,
             ...kafkaContext,
           });
           await this.deadLetter(

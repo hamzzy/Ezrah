@@ -212,6 +212,11 @@ describe('StepExecutorService', () => {
     );
     await service.onModuleInit();
 
+    expect(consumer.subscribe).toHaveBeenCalledWith({
+      topic: topics.IDENTITY_VERIFICATION,
+      fromBeginning: true,
+    });
+
     const pending = handler!({
       message: {
         key: Buffer.from(request().id),
@@ -234,6 +239,58 @@ describe('StepExecutorService', () => {
     expect(metrics.recordDlqWrite).toHaveBeenCalledWith(
       'IDENTITY_VERIFICATION',
       'processing_error',
+    );
+    await service.onApplicationShutdown();
+  });
+
+  it('dead-letters a structurally invalid command without executing it', async () => {
+    config.role = 'identity';
+    let handler:
+      | ((payload: {
+          message: { value: Buffer; key: Buffer };
+        }) => Promise<void>)
+      | undefined;
+    const consumer = {
+      connect: jest.fn().mockResolvedValue(undefined),
+      subscribe: jest.fn().mockResolvedValue(undefined),
+      run: jest.fn().mockImplementation(async ({ eachMessage }) => {
+        handler = eachMessage as typeof handler;
+      }),
+      disconnect: jest.fn().mockResolvedValue(undefined),
+    };
+    kafka.kafka.consumer.mockReturnValue(consumer);
+    const service = new StepExecutorService(
+      repository as unknown as PipelineRepository,
+      kafka as unknown as KafkaService,
+      metrics as unknown as MetricsService,
+    );
+    await service.onModuleInit();
+
+    await handler!({
+      message: {
+        key: Buffer.from(request().id),
+        value: Buffer.from(
+          JSON.stringify({
+            ...command('IDENTITY_VERIFICATION'),
+            attempt: 0,
+          }),
+        ),
+      },
+    });
+
+    expect(repository.startStep).not.toHaveBeenCalled();
+    expect(metrics.recordConsumerFailure).toHaveBeenCalledWith(
+      'IDENTITY_VERIFICATION',
+      'malformed_message',
+    );
+    expect(kafka.publish).toHaveBeenCalledWith(
+      `${topics.IDENTITY_VERIFICATION}.dlq`,
+      request().id,
+      { reason: 'Malformed step command' },
+    );
+    expect(metrics.recordDlqWrite).toHaveBeenCalledWith(
+      'IDENTITY_VERIFICATION',
+      'malformed_message',
     );
     await service.onApplicationShutdown();
   });

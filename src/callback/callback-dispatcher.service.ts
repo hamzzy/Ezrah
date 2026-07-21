@@ -9,6 +9,10 @@ import { PipelineRepository } from '../database/pipeline.repository';
 import { PipelineEvent } from '../domain/model';
 import { UnsafeCallbackUrlError } from '../domain/callback-url';
 import { KafkaService } from '../kafka/kafka.service';
+import {
+  decodePipelineEvent,
+  InvalidKafkaMessageError,
+} from '../kafka/message-codec';
 import { MetricsService } from '../metrics/metrics.service';
 import { StructuredLogger } from '../observability/structured-logger';
 import { CallbackHttpClient } from './callback-http-client';
@@ -37,7 +41,9 @@ export class CallbackDispatcherService
     await this.consumer.connect();
     await this.consumer.subscribe({
       topic: topics.PIPELINE_EVENTS,
-      fromBeginning: false,
+      // New groups replay durable events; callback delivery records make that
+      // replay idempotent. Existing groups resume from committed offsets.
+      fromBeginning: true,
     });
     await this.consumer.run({
       eachMessage: async ({ topic, partition, message }) => {
@@ -49,8 +55,8 @@ export class CallbackDispatcherService
         };
         let event: PipelineEvent;
         try {
-          event = JSON.parse(message.value.toString()) as PipelineEvent;
-        } catch {
+          event = decodePipelineEvent(message.value.toString());
+        } catch (error) {
           this.metrics.recordConsumerFailure(
             'CALLBACK_DISPATCHER',
             'malformed_message',
@@ -58,6 +64,26 @@ export class CallbackDispatcherService
           this.logger.warn({
             event: 'pipeline_event_discarded',
             reason: 'malformed_message',
+            validationReason:
+              error instanceof InvalidKafkaMessageError
+                ? error.reason
+                : 'unknown',
+            ...kafkaContext,
+          });
+          return;
+        }
+        if (message.key?.toString() !== event.requestId) {
+          this.metrics.recordConsumerFailure(
+            'CALLBACK_DISPATCHER',
+            'misrouted_message',
+          );
+          this.logger.warn({
+            event: 'pipeline_event_discarded',
+            reason: 'misrouted_message',
+            eventId: event.eventId,
+            requestId: event.requestId,
+            attempt: event.attempt,
+            eventType: event.type,
             ...kafkaContext,
           });
           return;
