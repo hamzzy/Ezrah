@@ -1,0 +1,136 @@
+import { status as grpcStatus } from '@grpc/grpc-js';
+import { Subject } from 'rxjs';
+import { PipelineRepository } from '../database/pipeline.repository';
+import { PipelineEvent, RequestRecord } from '../domain/model';
+import { NotificationService } from '../observation/notification.service';
+import { CredentialController } from './credential.controller';
+
+const requestId = '00000000-0000-4000-8000-000000000001';
+
+function request(): RequestRecord {
+  const now = new Date();
+  return {
+    id: requestId,
+    idempotency_key: 'watch-test',
+    subject_did: 'did:example:watch',
+    credential_type: 'EmploymentCredential',
+    claims: {},
+    callback_url: null,
+    status: 'RECEIVED',
+    failed_step: null,
+    failure_reason: null,
+    attempt: 1,
+    signed_credential: null,
+    created_at: now,
+    updated_at: now,
+  };
+}
+
+function event(sequenceNumber: number): PipelineEvent {
+  return {
+    eventId: `00000000-0000-4000-8000-${sequenceNumber.toString().padStart(12, '0')}`,
+    requestId,
+    sequenceNumber,
+    type: sequenceNumber === 1 ? 'REQUEST_ACCEPTED' : 'STEP_STARTED',
+    ...(sequenceNumber > 1 ? ({ step: 'IDENTITY_VERIFICATION' } as const) : {}),
+    attempt: 1,
+    timestamp: new Date(sequenceNumber * 1000).toISOString(),
+    payload: {},
+  };
+}
+
+const flush = (): Promise<void> =>
+  new Promise((resolve) => setImmediate(resolve));
+
+describe('CredentialController WatchRequest', () => {
+  let repository: jest.Mocked<
+    Pick<PipelineRepository, 'getRequest' | 'listEvents'>
+  >;
+  let requestEvents: Subject<string>;
+  let controller: CredentialController;
+
+  beforeEach(() => {
+    repository = {
+      getRequest: jest.fn().mockResolvedValue(request()),
+      listEvents: jest.fn().mockResolvedValue([]),
+    };
+    requestEvents = new Subject<string>();
+    controller = new CredentialController(
+      repository as unknown as PipelineRepository,
+      { requestEvents } as NotificationService,
+    );
+  });
+
+  it('replays durable history in sequence order', async () => {
+    repository.listEvents.mockResolvedValueOnce([event(1), event(2)]);
+    const received: Array<Record<string, unknown>> = [];
+    const subscription = controller
+      .watch({ requestId })
+      .subscribe((value) => received.push(value));
+
+    await flush();
+
+    expect(received.map((value) => value.sequenceNumber)).toEqual([1, 2]);
+    expect(repository.listEvents).toHaveBeenCalledWith(requestId, 0);
+    subscription.unsubscribe();
+  });
+
+  it('does not miss an event emitted during replay', async () => {
+    repository.listEvents
+      .mockImplementationOnce(async () => {
+        requestEvents.next(requestId);
+        return [event(1)];
+      })
+      .mockResolvedValueOnce([event(2)]);
+    const received: number[] = [];
+    const subscription = controller
+      .watch({ requestId })
+      .subscribe((value) => received.push(value.sequenceNumber as number));
+
+    await flush();
+
+    expect(received).toEqual([1, 2]);
+    expect(repository.listEvents).toHaveBeenNthCalledWith(2, requestId, 1);
+    subscription.unsubscribe();
+  });
+
+  it('retries durable catch-up when it detects a sequence gap', async () => {
+    repository.listEvents
+      .mockResolvedValueOnce([event(3)])
+      .mockResolvedValueOnce([event(2), event(3)]);
+    const received: number[] = [];
+    const subscription = controller
+      .watch({ requestId, afterSequenceNumber: 1 })
+      .subscribe((value) => received.push(value.sequenceNumber as number));
+
+    await flush();
+
+    expect(received).toEqual([2, 3]);
+    expect(repository.listEvents).toHaveBeenCalledTimes(2);
+    subscription.unsubscribe();
+  });
+
+  it('terminates with DATA_LOSS when a sequence gap persists', async () => {
+    repository.listEvents.mockResolvedValue([event(3)]);
+    const error = await new Promise<unknown>((resolve) => {
+      controller
+        .watch({ requestId, afterSequenceNumber: 1 })
+        .subscribe({ error: resolve });
+    });
+
+    expect((error as { getError(): { code: number } }).getError().code).toBe(
+      grpcStatus.DATA_LOSS,
+    );
+    expect(repository.listEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it('removes the notification subscription on client disconnect', async () => {
+    const subscription = controller.watch({ requestId }).subscribe();
+    expect(requestEvents.observed).toBe(true);
+
+    subscription.unsubscribe();
+    await flush();
+
+    expect(requestEvents.observed).toBe(false);
+  });
+});

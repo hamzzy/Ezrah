@@ -1,0 +1,10 @@
+services:
+  identity-worker:
+    environment:
+      IDENTITY_FAILURE_RATE: '0'
+      SIMULATED_DELAY_MS: '25'
+
+  signing-worker:
+    environment:
+      SIGNING_FAILURE_RATE: '0'
+      SIMULATED_DELAY_MS: '25'
